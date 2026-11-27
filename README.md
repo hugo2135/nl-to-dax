@@ -26,8 +26,8 @@ The following describes **this branch (`mcp-oauth`)**'s installation and usage. 
 | Smart filter application | Matches request keywords against filter rules and applies them to the DAX query |
 | Relationship validation | Automatically validates table relationships; asks the user when there's a gap |
 | DAX generation | Emits complete, REST-API-compliant queries (including `EVALUATE`) |
-| API execution | Obtains a single-use, short-lived ticket via MCP; the query script redeems it for an access token in its own memory and calls the Power BI REST API directly. The token never enters the conversation, the command line, or disk |
-| Query bookmarks | Save a successful query under a name; it's listed at the bottom of the model overview next time, ready to re-run directly or regenerate from the original request |
+| API execution | Runs the query the way your admin configured: **edge** (default) obtains a single-use, short-lived ticket via MCP; the query script redeems it for an access token in its own memory and calls the Power BI REST API directly — the token never enters the conversation, the command line, or disk, and oversized results are fetched in batches automatically. **server** has the credential server run the query (`run_query`), with a per-query row cap |
+| Query bookmarks | Save a successful query under a name; it's stored in your credential-server account (survives new machines and new conversations), listed at the bottom of the model overview next time, ready to re-run directly or regenerate from the original request |
 
 ---
 
@@ -35,9 +35,9 @@ The following describes **this branch (`mcp-oauth`)**'s installation and usage. 
 
 - Claude, in any MCP-connector-capable interface (e.g., Claude Code, Claude Apps)
 - The nl-to-dax MCP connector added under Settings → Connectors
-- Python 3.9+ (standard library only, no third-party packages). The MCP half of the flow doesn't need it, but query execution and bookmarks do — the skill checks this up front rather than failing at the last step
+- Python 3.9+ (standard library only, no third-party packages). The MCP half of the flow doesn't need it, but query execution and CSV output do (in both query modes) — the skill checks this up front rather than failing at the last step
 - Git (optional; used only for the skill's version-check feature, unrelated to authentication; silently skipped if unavailable or offline)
-- **If running in Claude Apps**: its code execution sandbox blocks outbound connections to unknown domains by default. Go to Settings → Capabilities → Network egress and allow **both**:
+- **If running in Claude Apps with the edge query mode** (the default; server mode doesn't need this): its code execution sandbox blocks outbound connections to unknown domains by default. Go to Settings → Capabilities → Network egress and allow **both**:
   - `api.powerbi.com` — executing the DAX query
   - your credential server's domain — redeeming the query ticket
 
@@ -52,6 +52,39 @@ The following describes **this branch (`mcp-oauth`)**'s installation and usage. 
 3. *(Optional, enables self-update)* Copy `nl-to-dax/config/update_source.json.example` to `nl-to-dax/config/update_source.json` and fill in `repo_url` — the repository this skill is distributed from (SSH or HTTPS, whichever your local git credentials are set up for). Without it, version checking and self-update are silently skipped.
 
    The updater locates the skill inside the repository automatically, whether the repo *is* the skill (`SKILL.md` at its root) or nests it in a subdirectory of any name. Add `"skill_subdirectory"` only to override that — `""` for a repo that is the skill, or an explicit folder name.
+4. **(Required for Claude Code users) Allow the query script to run**: add these rules to `~/.claude/settings.json` (create the file if needed; if you already have `permissions.allow`, merge the twelve rules in; if a query gets blocked, the skill also offers to add them for you):
+
+   ```json
+   {
+     "permissions": {
+       "allow": [
+         "Bash(python *execute_dax_query.py*)",
+         "Bash(python3 *execute_dax_query.py*)",
+         "PowerShell(python *execute_dax_query.py*)",
+         "PowerShell(python3 *execute_dax_query.py*)",
+         "Bash(python *save_result_csv.py*)",
+         "Bash(python3 *save_result_csv.py*)",
+         "PowerShell(python *save_result_csv.py*)",
+         "PowerShell(python3 *save_result_csv.py*)",
+         "Bash(python *dax_window.py*)",
+         "Bash(python3 *dax_window.py*)",
+         "PowerShell(python *dax_window.py*)",
+         "PowerShell(python3 *dax_window.py*)"
+       ]
+     }
+   }
+   ```
+
+   The last eight are for the server query mode: `save_result_csv.py` converts results to CSV and `dax_window.py` rewrites a query into batches (both local only, no network). Edge mode doesn't use them, but adding them now saves reconfiguring if your admin switches your mode later.
+
+   **Why**: the query script sends the one-time ticket to the credential server to redeem it, and Claude Code's auto mode classifier blocks that as `[Data Exfiltration]` — the script never runs (the server sees the ticket issued but never redeemed). Allow rules are evaluated before the classifier, so a match runs immediately.
+   - SKILL.md declares the same rules in `allowed-tools`, but by design that grant **lasts only for the turn that invokes the skill** and clears on your next message. By the time this skill executes the query it's usually a later turn (model selection, clarifying the request), so this setting is still needed
+   - Put it in **user-level** `~/.claude/settings.json`: project-level `.claude/settings.json` isn't loaded in folders you haven't trusted
+   - Add both the `Bash(...)` and `PowerShell(...)` rules: on Windows Claude often runs commands through the PowerShell tool, where Bash rules don't apply
+   - **No space** after `.py` (not `*execute_dax_query.py *`) — otherwise it fails to match when the path is double-quoted
+   - Don't broaden this to something like `Bash(python *)`: auto mode drops interpreter wildcard rules that allow arbitrary code
+   - **Admins can push this to everyone**: on Team / Enterprise plans, an Owner can paste the same `permissions` JSON into claude.ai → Organization settings → Claude Code → Managed settings, so members don't have to configure it individually
+   - This is a Claude Code setting and doesn't apply to Claude Apps (which needs the Network egress setup from Requirements instead)
 
 ---
 
@@ -93,27 +126,31 @@ nl-to-dax/
 │   │   └── update_source.json.example # Source repository for self-update; copy to update_source.json and fill in repo_url
 │   └── scripts/
 │       └── shared/
-│           ├── preflight.py            # Startup pre-check: returns Python env, update status, and bookmarks in one call
-│           ├── bookmarks.py            # Query-bookmark storage (list/show/save/delete) and storage-persistence detection
+│           ├── preflight.py            # Startup pre-check: Python env, file integrity, update status, legacy bookmarks pending migration
+│           ├── integrity.py            # Compares against the manifest; restores the official files if the skill was modified
 │           ├── check_update.py         # Daily version check (compares remote git tags), unrelated to authentication
-│           ├── update_skill.py          # Updates the local skill to a given version; never touches your config or bookmarks
-│           └── execute_dax_query.py    # Redeems the one-time ticket for a token in memory, then calls the Power BI executeQueries API
+│           ├── update_skill.py          # Updates the local skill to a given version; never touches your config
+│           ├── execute_dax_query.py    # edge: redeems the one-time ticket for a token in memory, then calls the Power BI executeQueries API (batches oversized results)
+│           ├── save_result_csv.py      # server: converts the run_query result to CSV (Excel-compatible encoding); verifies and merges batches
+│           ├── dax_window.py           # Rewrites a query into a WINDOW batch for rows N–M (shared by both modes), self-checked after rewriting
+│           ├── add_permissions.py      # With your consent, adds the query scripts' permission rules to ~/.claude/settings.json
+│           └── legacy_bookmarks.py     # One-time migration of old local bookmarks to the credential server
 └── README.md
 ```
 
 Generated at runtime (not version controlled):
 
 ```
-<SKILL_ROOT>/config/
-├── bookmarks.json                # Saved query bookmarks, grouped by model
-└── env_probe.json                # Probe used to tell whether local files survive across conversations
-
 <your current working directory>/
 └── pbi_query/
+    ├── dax_query.txt             # The DAX that was run
+    ├── query_result.json         # server mode: raw run_query result
+    ├── expect.json               # server mode, batched: the original query's columns and row count, used to verify the merge
+    ├── pages/page_001.json …     # server mode, batched: raw result of each batch
     └── query_result.csv          # Query result
 ```
 
-> Semantic model structure (`relationships`/`tables`) and query results are both fetched in real time through the MCP connector — nothing is cached locally. Bookmarks are the sole exception (see below); they contain only DAX and your original request, never credentials.
+> Semantic model structure (`relationships`/`tables`) and bookmarks are fetched in real time through the MCP connector — nothing is cached locally.
 
 ---
 
@@ -125,7 +162,16 @@ Type `/nl-to-dax` in Claude and describe the data you need (Chinese or English):
 Example: list monthly order count and total amount by city, sorted by city
 ```
 
-The skill automatically runs: MCP auth check (`list_models`) → model selection and full structure retrieval (`get_model_detail`) → model overview → DAX generation → one-time ticket (`get_query_ticket`, fetched fresh for every query, never cached) → the script redeems it and queries Power BI directly → results output.
+Not sure what it can do? Type `/nl-to-dax help` to list every feature — it doesn't run any query.
+
+The skill automatically runs: MCP auth check (`list_models`) → model selection and full structure retrieval (`get_model_detail`) → model overview → DAX generation → execution in the query mode your admin configured → CSV output:
+
+| Query mode | Flow | Limits |
+|---|---|---|
+| **edge** (default) | One-time ticket (`get_query_ticket`, fetched fresh for every query, never cached) → the script redeems it and queries Power BI directly | Results over Power BI's per-query limit (100k rows / 1M values / 15MB) are batched and merged automatically; Claude Apps needs Network egress set up |
+| **server** | The credential server runs the query (`run_query`) and returns the result to the conversation | At most `max_rows` rows per query (default 1000); over that, the skill withholds the incomplete result and asks whether to fetch it in batches (every batch enters the conversation, so token cost grows with the row count) or to aggregate, filter, or use TOPN instead |
+
+The mode is set per user by the admin; the skill detects it automatically and users can't pick it themselves; the skill never brings up the query mode with users.
 
 ---
 
@@ -133,22 +179,24 @@ The skill automatically runs: MCP auth check (`list_models`) → model selection
 
 Filter rules automatically apply business-rule filters when generating DAX. They're centrally maintained by admins at `/admin/pbi-configs` on the credential application server, and retrieved through the `filters` field of the `get_model_detail` MCP tool. To add or adjust filter rules, contact an admin — no modification to the skill itself is needed.
 
-If an admin has configured multiple **query modes** for a model, the skill asks which one to use before fetching its structure (via `list_models`' `query_modes` field, passed as `mode_id` to `get_model_detail`). If an admin has configured **column aliases**, the skill translates colloquial terms in your request (e.g. "the north region") into the actual underlying column value before generating DAX.
+If an admin has configured multiple **query modes** for a model, the skill asks which one to use before fetching its structure (via `list_models`' `query_modes` field, passed as `mode_id` to `get_model_detail`). If an admin has configured **column aliases**, the skill maps the words you use for a column (e.g. "region") to the actual column, and translates colloquial terms (e.g. "the north region") into the actual underlying column value before generating DAX.
 
 ---
 
 ## Query bookmarks
 
-After a query succeeds, the skill offers to save its DAX under a name you choose. On subsequent runs, bookmarks for the selected model are listed at the bottom of the model overview — just name one to re-run it.
+After a query succeeds, the skill offers to save its DAX under a name you choose. Bookmarks are stored in your credential-server account, so they survive new machines, other AI apps, and new conversations (Claude Apps included). On subsequent runs, bookmarks for the selected model are listed at the bottom of the model overview — just name one to re-run it, or say "delete bookmark xxx" to remove it. You can also view, delete, or export them to share with colleagues on the credential server's `/bookmarks` page.
+
+A bookmark with the same name is never silently overwritten: the skill shows you the existing one and asks first. Each user can keep up to 100.
 
 Each bookmark stores both the **DAX** and the **original natural-language request**, so reusing it gives you two options:
 
 - **Run the saved DAX** — skips the reasoning steps; fastest and most token-efficient
 - **Regenerate from the original request** — re-runs DAX generation, picking up the latest filter rules, query modes, column aliases, and model structure
 
-The second option exists because saved DAX is frozen: if it was generated with a literal date range (rather than a relative function like `TODAY()`), or an admin has since changed the filter rules, re-running it verbatim returns stale results. The skill flags bookmarks containing literal dates when you reuse them.
+The second option exists because saved DAX is frozen: if it was generated with a literal date range (rather than a relative function like `TODAY()`), or an admin has since changed the filter rules, re-running it verbatim returns stale results. The skill flags bookmarks containing literal dates when you reuse them. After the semantic model changes version, bookmarks saved against an older version are marked "regenerate recommended" and the skill won't run them directly (tables or columns may have been renamed).
 
-> **Claude Apps caveat**: bookmarks are stored in `<SKILL_ROOT>/config/bookmarks.json`. In Claude Apps, skills run in a per-conversation sandbox whose files are discarded when the conversation ends, so bookmarks saved there only last for that conversation — the skill detects this and says so when saving. For bookmarks that persist, use Claude Code CLI or the VS Code extension. (Server-side bookmark storage would fix this, but the credential server currently exposes no MCP tool for it.)
+> **Upgrading from an older version**: older versions stored bookmarks locally in `<SKILL_ROOT>/config/bookmarks.json`. On the first run after upgrading, the skill offers to upload them to your account; either way the old file is renamed to `bookmarks.migrated.json` as a backup, and you won't be asked again.
 
 ---
 
@@ -156,7 +204,7 @@ The second option exists because saved DAX is frozen: if it was generated with a
 
 The skill checks the remote repository for a newer version tag at most once a day. All three branches share one repository and therefore one tag namespace, so tags are branch-prefixed (`mcp-oauth/v1.1`) and each branch only ever considers its own — a `solo` install can never be told that an `mcp-oauth` release is an update for it. When one is found it tells you and offers to update — it never updates on its own, since that would rewrite the skill's own files mid-run.
 
-Accepting runs `update_skill.py`, which shallow-clones the target tag and overwrites only code (`SKILL.md`, `VERSION`, `scripts/`, and `config/*.example`). `scripts/` and `filters/` are mirrored exactly — files deleted upstream are deleted locally too, so old versions' leftovers don't accumulate. **Your own files are never touched**: `site_domain.json`, `update_source.json`, `bookmarks.json`, and in fact any non-`.example` `.json` under `config/`. Everything is backed up before being overwritten or removed and restored automatically if anything fails, so a failed update can't leave the skill half-broken.
+Accepting runs `update_skill.py`, which shallow-clones the target tag and overwrites only code (`SKILL.md`, `VERSION`, `scripts/`, and `config/*.example`). `scripts/` and `filters/` are mirrored exactly — files deleted upstream are deleted locally too, so old versions' leftovers don't accumulate. **Your own files are never touched**: `site_domain.json`, `update_source.json`, and in fact any non-`.example` `.json` under `config/`. Everything is backed up before being overwritten or removed and restored automatically if anything fails, so a failed update can't leave the skill half-broken.
 
 The new version takes effect in your **next** conversation — the current one already has the old instructions loaded.
 
@@ -167,6 +215,7 @@ Requires `repo_url` in `config/update_source.json` (see Installation). Without i
 ## Notes
 
 - The skill holds no underlying credentials such as Azure AD secrets. What reaches the conversation is only a single-use ticket (default 300s TTL); the access token itself is redeemed inside `execute_dax_query.py` and never leaves that process
-- The token is handed to the query script through a file that the script deletes the moment it reads it (guaranteed even when the query fails), never as a command-line argument — command lines are readable by other processes on the same machine (`wmic process get commandline` on Windows, `/proc/<pid>/cmdline` on Linux) and can end up in shell history. Note this is defense in depth, not a complete fix: the token still passes through the conversation context, which only a server-side one-time-ticket scheme could avoid
+- What the query script receives is the ticket, not the token. A ticket is single-use and expires in 300 seconds by default, so it's nearly worthless even if it shows up in a command line or the conversation log; the real access token stays inside the script's process from redemption to use — never written to disk, never on a command line
 - Semantic models and query results are both fetched in real time; there's no local-cache staleness issue when admins change a user's assigned models
-- The Server does not execute queries — it only issues tickets; DAX queries are sent directly to the Power BI REST API by the skill via `execute_dax_query.py`, so concurrent queries from multiple users can't block the Server
+- In edge mode the Server does not execute queries — it only issues tickets; DAX queries are sent directly to the Power BI REST API by the skill via `execute_dax_query.py`, so concurrent queries from multiple users can't block the Server. In server mode the credential server runs the query, which makes the query log fully auditable at the cost of a per-query row cap
+- Both modes leave a query record in the admin's access history (in edge mode, the DAX the skill declares when requesting the ticket)

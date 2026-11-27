@@ -224,7 +224,11 @@ def _prune_empty_dirs() -> None:
                 pass
 
 
-def main() -> None:
+def run_update(target=None) -> dict:
+    """更新（或還原）到指定版本，回傳摘要 dict；只寫 stderr，不印 stdout。
+
+    integrity.py 也用這個函式把被改動的檔案還原成「同一版」的官方檔案。
+    """
     source = check_update.load_update_source(SKILL_ROOT)
     repo_url = source.get('repo_url')
     if not repo_url:
@@ -234,13 +238,12 @@ def main() -> None:
         )
     subdir = source.get('skill_subdirectory')
 
-    target = sys.argv[1] if len(sys.argv) > 1 else None
     if target:
-        # 允許只輸入 v1.1，內部補上 channel 前綴——tag 實際命名為 <channel>/vX.Y，
+        # 允許只輸入 v1.1 或 1.1，內部補上 channel 前綴——tag 實際命名為 <channel>/vX.Y，
         # 因為三條分支共用同一個 git 倉庫、也就共用 tag 命名空間
         prefix = f"{check_update.TAG_CHANNEL}/"
         if not target.startswith(prefix):
-            target = prefix + target
+            target = prefix + (target if target.startswith('v') else 'v' + target)
     else:
         target = check_update._fetch_latest_remote_tag(repo_url)
         if not target:
@@ -275,14 +278,19 @@ def main() -> None:
         os.remove(state_path)
 
     print(f"完成：{before} → {after}", file=sys.stderr)
-    print(json.dumps({
+    return {
         "success": True,
         "version_before": before,
         "version_after": after,
         "target": target,
         "files_updated": len(updates),
         "files_removed": len(removals),
-    }, ensure_ascii=False))
+    }
+
+
+def main() -> None:
+    target = sys.argv[1] if len(sys.argv) > 1 else None
+    print(json.dumps(run_update(target), ensure_ascii=False))
 
 
 if __name__ == "__main__":

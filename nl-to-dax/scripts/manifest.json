@@ -1,0 +1,16 @@
+{
+  "version": "1.1",
+  "files": {
+    "SKILL.md": "79b173e2cc899d304768aa20d1f2b8dfa0854f545eff0c83a8f7746981a59104",
+    "VERSION": "1523e9e982ff804c6d979e1bb2c6f3d7bae35307e8ce458bffc0d12a442b98da",
+    "scripts/shared/add_permissions.py": "624c654dde31faf6c64b176c81872ac78dd6624821141ce16cae3137510387dc",
+    "scripts/shared/check_update.py": "70aa2e7005664d2998ca724efbf16ad19ff1ec71e2c543885895d75659e7268b",
+    "scripts/shared/dax_window.py": "b96108f7ec93e373fa8411d893014bb7810519fca56e36b8842fc46859ada6ec",
+    "scripts/shared/execute_dax_query.py": "8fde3f614f53a02eef1e4a3a682bc184ba969164e7bc3e4c0c8481a9597d6113",
+    "scripts/shared/integrity.py": "bb938c5188166e72f37110a253886c9f155b6840a8d4cb8a60e0e4144c594f05",
+    "scripts/shared/legacy_bookmarks.py": "2a7ba5dfca1b62a5fcf0bcb4ee8fec89dc9e6bd77aaa6f21dc80b138f336b8da",
+    "scripts/shared/preflight.py": "8d1df6d8c1e40752a2198d805548c801d78225fe6941092d913a8e522a6dbe52",
+    "scripts/shared/save_result_csv.py": "7a5c23b478418e1db9ba6d531e110222e3ccad101157b63a0052d6819eb954c7",
+    "scripts/shared/update_skill.py": "4a88b9ef5860ff23f5ae336e27c56dea45490c1383b49ebab24da1dda79c9f6c"
+  }
+}

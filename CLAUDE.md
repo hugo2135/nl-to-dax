@@ -11,6 +11,7 @@
   - 這幾個 Step 的修改**一律先在 `solo` 分支進行**，驗證後再 merge/rebase 到 `server-token`、`mcp-oauth`
   - 嚴禁直接在 `server-token` 或 `mcp-oauth` 上修改這幾個 Step，避免三條分支各自分岔、日後難以合併
   - **例外**：Step 0.4 的篩選規則「比對演算法」（收集預設篩選、比對 contextKeywords、決定最終篩選集）三分支共用；但「資料來源」是各分支專屬——`solo`/`server-token` 讀本機 `filters/*.json`，`mcp-oauth` 改讀 `get_model_detail` 回傳的 `filters` 欄位（管理員於申請程式 `/admin/pbi-configs` 集中維護）。`mcp-oauth` 已移除本機 `filters/` 資料夾。
+  - **例外**：Step 0.5（欄位別名 `column_aliases`）資料只存在 Server，直接在 `mcp-oauth` 維護，不回推 `solo`——能用 `solo` 的人本來就清楚語意模型結構，不需要別名對照。
 - **Step -1**（環境檢查與認證取得）、**Step 5**（執行查詢的認證串接）是各分支專屬邏輯，不受上述共用限制，各自獨立維護
 
 ### Commit 訊息格式（Conventional Commits）
@@ -44,10 +45,13 @@ breaking: 重構 JWT 憑證格式，payload 欄位名稱變更
 - 累積數個相關 commit 後，或完成一個明確功能里程碑時打 tag
 - 不需要每個 commit 都打 tag
 - 打 tag 前同步更新 `.history` 與 `nl-to-dax/VERSION`（兩者版號必須一致，`VERSION` 是 skill 自動檢查更新時比對的依據）
+- **打 tag 前最後一步執行 `python tools/build_manifest.py`，產生的 `nl-to-dax/scripts/manifest.json` 一起 commit**：使用者端 `integrity.py` 以它判斷 skill 檔案有沒有被改過，清單與 tag 內容不一致時，所有使用者每次啟動都會被判定「檔案被改」而觸發還原。產生器刻意放在 `tools/`、不隨 skill 發佈，使用者端不能重產清單
 
 ```bash
-git tag v0.2
-git push origin v0.2
+python tools/build_manifest.py
+git add nl-to-dax/scripts/manifest.json && git commit -m "chore: 更新 manifest"
+git tag mcp-oauth/v1.2
+git push origin mcp-oauth/v1.2
 ```
 
 ---
@@ -70,8 +74,10 @@ git push origin v0.2
 |------|---------|-------------|
 | `chunk_model.py` | 拆分語意模型 JSON | 不知道 DAX、不知道 API |
 | `pbi_api_client.py` | 呼叫 Power BI REST API | 不知道篩選邏輯、不知道模型結構 |
+| `dax_window.py` | 把 DAX 改寫成 WINDOW 分批查詢並自我檢查 | 不連網、不知道是哪種查詢方式在用 |
 | `filters/*.json` | 宣告業務規則篩選條件 | 不含任何程式邏輯 |
 | `preflight.py` | 啟動檢查的編排層 | 不含檢查邏輯本身，只呼叫各腳本並組裝成單一 JSON |
+| `integrity.py` | 比對 manifest，被改動就還原成同版官方檔案 | 不能產生 manifest（那是 `tools/build_manifest.py` 的事）；開發倉庫內一律不動 |
 
 **原則：新增業務規則優先考慮新增設定檔，而非修改程式碼。**
 
@@ -89,15 +95,15 @@ git push origin v0.2
 - **輸出 CSV 前先確保目錄存在**（`os.makedirs(..., exist_ok=True)`），避免路徑不存在導致靜默失敗
 
 ### 已定案的設計決策（不需要再重新討論）
-- **查詢書籤永久留在本機**（`<SKILL_ROOT>/config/bookmarks.json`），不做 Server 端書籤 API。
-  理由不是伺服器資源——書籤只有幾 KB、寫入頻率極低，成本相較於每次對話都要傳的
-  `get_model_detail`（實測約 95KB）根本是雜訊——而是**職責歸屬**：篩選規則／查詢模式／
-  欄位別名是管理員定義的業務規則，必須集中治理；「我存的查詢」則是個人工作狀態，
-  放本機才符合歸屬，同時不新增失效點（Server 掛掉書籤照常可用），也不讓 Server
-  累積「誰在追什麼問題」這類隱私資訊。
-  **代價是永久性的、不是待補缺口**：Claude Apps 的沙盒每次對話清空，該環境下書籤只在
-  當次對話有效。SKILL.md 與 README 已明確告知並建議改用 Claude Code CLI／VS Code
-  擴充功能長期保存，措辭不需再改。
+- **查詢書籤（`mcp-oauth`）統一存在 Server**，透過 MCP 工具 `list_bookmarks`／`save_bookmark`／
+  `delete_bookmark` 存取，本機不保存（2026-11 定案，推翻先前「書籤永久留在本機」的決策）。
+  理由：Server 已提供書籤 API（換電腦、換 client、Claude Apps 沙盒開新對話都還在，
+  另有 `possibly_outdated` 版本比對與 `/bookmarks` 匯出分享），本機方案在 Claude Apps
+  下書籤只活一個對話的缺陷因此可以消除。接受的代價：Server 掛掉時書籤不可用；
+  Server 會保有「誰存了哪些查詢」（edge／server 兩種模式的查詢紀錄本來就有，增量有限）。
+  - 舊版本機書籤由 `legacy_bookmarks.py` 一次性遷移（export → 逐筆 `save_bookmark` → archive 改名備份），
+    不再寫入本機。`save_bookmark` 同名衝突時**必須先問使用者**才能帶 `overwrite=true`。
+  - `solo`／`server-token` 沒有 Server 書籤可用，仍維持本機 `bookmarks.py`。
 
 ### 敏感值傳遞規則
 - **access token 絕對不能經過 Claude**，一律由腳本自己去換、自己用：`mcp-oauth` 是拿一次性 `ticket` 交給 `execute_dax_query.py`，由腳本自行 POST `redeem_url` 換成 token 後直接呼叫 Power BI；`solo`／`server-token` 則是腳本自己讀本機憑證檔換 token。Claude 只負責傳遞 ticket 或觸發腳本，從不接觸 token 本身
@@ -123,11 +129,17 @@ git push origin v0.2
 
 ### mcp-oauth 分支開放問題
 
-> 此分支已完成 SKILL.md 骨架重構，本機憑證管理腳本（`check_setup.py`、`fetch_credential.py`、`fetch_model.py`、`pbi_api_client.py`、`model_overview.py`、`skill_settings.py`）與對應 trigger 腳本已移除。後端已提供正式的 MCP 工具定義（`list_models`、`get_model_detail`、`get_query_ticket`，見下方架構說明），SKILL.md 已依此更新，不再是暫定介面。
+> 此分支已完成 SKILL.md 骨架重構，本機憑證管理腳本（`check_setup.py`、`fetch_credential.py`、`fetch_model.py`、`pbi_api_client.py`、`model_overview.py`、`skill_settings.py`）與對應 trigger 腳本已移除。後端已提供正式的 MCP 工具定義（`list_models`、`get_model_detail`、`get_query_ticket`、`run_query`、`list_bookmarks`/`save_bookmark`/`delete_bookmark`，規格見 Server 提供的 `skill-integration.md`），SKILL.md 已依此更新，不再是暫定介面。
 
-**架構確認（跟最初假設不同，記錄避免之後又搞錯）**：Server 端**不提供執行查詢的 MCP 工具**。DAX 查詢是 Skill 自己直接對 Power BI 的 `executeQueries` REST API 發送請求（`scripts/shared/execute_dax_query.py`），不經過 nl-to-dax 的 Server——這是刻意設計，避免多使用者併發查詢時卡住 Server 的同步呼叫。
+**兩種查詢方式（Server v2.0）**：`list_models`／`get_model_detail` 回傳 `query_execution`，由管理員依使用者設定，skill 不能自選：
+- `edge`（預設）：Skill 自己直接對 Power BI 的 `executeQueries` REST API 發送請求（`scripts/shared/execute_dax_query.py`），不經過 nl-to-dax 的 Server——避免多使用者併發查詢時卡住 Server 的同步呼叫。結果過大時自動 WINDOW 分批，無列數上限。
+- `server`：呼叫 MCP 工具 `run_query(pbi_config_id, dax)` 由 Server 代查，結果直接回到對話，有 `max_rows` 上限（預設 1000）。`truncated: true`（`truncated_reason`：`max_rows`／`powerbi_row_limit`／`powerbi_byte_limit`）時不輸出截斷的資料，**詢問使用者是否分批**（說明 token 成本並提供彙總／篩選／TOPN 替代做法），同意後才由 Claude 逐批呼叫 `run_query`（Server v3.3 規格，2026-11 定案）。結果經 `save_result_csv.py` 轉成 CSV（Write 工具寫不出 BOM），兩種模式的 CSV 格式一致。
+  - **分批改寫一律交給 `dax_window.py`**，Claude 不自己寫 `WINDOW`：腳本只在原查詢最外層加一層 `WINDOW`（edge 的 `execute_dax_query.py` 也 import 同一份），括號／引號不成對、多個 EVALUATE、START AT 不改寫，改寫後再拆一次自我檢查。
+  - **改寫出錯的配套**：分批途中出現 `DAX 執行錯誤`（原查詢能跑、包上 WINDOW 才錯）或 `save_result_csv.py --pages` 驗證不通過（欄位與原查詢不同、批間重複列、總列數不符）→ 停止分批、不輸出、不讓 Claude 自行修改 DAX 重試。
+- 不論哪種模式 skill 都附帶完整腳本、preflight 一律檢查 Python；skill 只負責依 `query_execution` 選路，以及處理超出單次上限的需求。
+- **skill 不向使用者提起查詢方式**：不論遇到什麼失敗，都不說 edge／server 的差異、不建議請管理員切換——使用者知道了也改變不了自己能用哪一種（2026-11 定案）。
 
-**查詢授權採一次性 ticket**（2026-08 上線，取代最初的 `get_powerbi_token` 直接回傳 token 設計）：`get_query_ticket(pbi_config_id)` 回傳單次使用、預設 300 秒效期的 `ticket` 與 `redeem_url`；**兌換成 access token 的動作在 `execute_dax_query.py` 內部完成**，token 只存在該行程的記憶體，不進對話上下文、不進命令列、不落地。
+**查詢授權採一次性 ticket**（edge 模式；2026-08 上線，取代最初的 `get_powerbi_token` 直接回傳 token 設計）：`get_query_ticket(pbi_config_id, dax)`（`dax` 為選填，但一律帶上，作為管理員存取歷史的查詢紀錄）回傳單次使用、預設 300 秒效期的 `ticket` 與 `redeem_url`；**兌換成 access token 的動作在 `execute_dax_query.py` 內部完成**，token 只存在該行程的記憶體，不進對話上下文、不進命令列、不落地。
 - **token 快取指引與舊設計相反**：ticket 單次使用，每次查詢前都要重新呼叫 `get_query_ticket`，不快取。
 - **過期重試是必要路徑，不是選配**：Bash 執行前的權限確認等待會算進 ticket 效期，使用者稍微離開就可能過期。腳本兌換回 401 時輸出 `"ticket_expired": true`，Skill 據此重新取票後重跑一次（上限一次）。SKILL.md 因此要求**先寫 `dax_query.txt` 再取票**，重試時不需重新生成 DAX。
 - Network egress 需放行兩個網域：`api.powerbi.com`（執行查詢）與申請程式網域（兌換 ticket）。
@@ -137,9 +149,9 @@ git push origin v0.2
 - ~~`server-token` 分支要不要保留當 fallback~~：後端已明確表示新舊 skill 一律統一改用 MCP，**不維護兩條並行路徑**，`server-token` 分支維持原規劃（過渡用，之後合併回來取代）。
 - ~~`get_powerbi_token` → `get_query_ticket` 遷移~~：已於 2026-08 實測驗證完整路徑——`get_powerbi_token` 確認回 `Unknown tool`（MCP connector 需重新連線才會生效）、`get_query_ticket` 回傳格式與 SKILL.md 描述一致、`execute_dax_query.py` 兌換並執行查詢成功、重複使用同一張 ticket 正確觸發 `ticket_expired`。
 - ~~`query_modes`/`column_aliases` 實際驗證~~：已於 2026-08 實測 `list_models`/`get_model_detail` 確認兩個欄位皆已回傳（目前既有模型未設定 query_modes/column_aliases 內容，但欄位結構已到位，純增量邏輯不受影響）。
+- ~~查詢結果是否落地成本機 CSV 檔~~：2026-11 定案維持落地 `pbi_query/query_result.csv`，edge 與 server 兩種模式皆同。
 
 仍待確認：
-- **查詢結果是否落地成本機 CSV 檔**：SKILL.md 目前預設維持落地（`pbi_query/query_result.csv`，由 Claude 用 Write 工具寫入），因為在 Claude Code 下寫檔案對使用者有意義；若之後主要在 Claude Apps sandbox 環境使用，寫了也是對話結束就消失，落不落地差異不大，需要重新評估。
 - **`check_update.py`（Skill 版本檢查）去留**：維持現有比對 git tag 的機制，還是之後打包成 plugin 後改用 marketplace 自帶的版本機制？跟認證機制無關。
 
 ### 與申請程式的 API 合約
