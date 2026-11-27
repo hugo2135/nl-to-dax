@@ -4,7 +4,40 @@
 > 此檔案的版號必須與 `nl-to-dax/VERSION` 一致。
 > 本檔案記錄 `mcp-oauth` 分支的歷史；`solo`／`server-token` 各自維護自己的版本線。
 
-## v1.1（目前版本）— 2026-08-10
+## v1.2（目前版本）— 2026-11-27
+
+### 兩種查詢方式（Server v2.0／v3.3）
+- 依 `get_model_detail` 的 `query_execution` 自動分流，使用者不能自選：`edge` 維持 ticket + `execute_dax_query.py`；`server` 改呼叫 `run_query`，由 Server 代查
+- 呼叫到不符的工具時（Server 回模式不符錯誤），自動改走另一種方式，不詢問使用者
+- **不向使用者提起查詢方式**：不論遇到什麼失敗，都不說 edge／server 的差異、不建議切換
+- 新增 `save_result_csv.py`：把 `run_query` 的回傳轉成 `utf-8-sig` CSV（Write 工具寫不出 BOM），兩種模式的 CSV 格式一致
+- `get_query_ticket` 一律帶上 `dax`，作為管理員存取歷史的查詢紀錄
+
+### 超過單次上限時分批查詢
+- edge：偵測到 `DaxRowCountNotSupported`／`DaxByteCountNotSupported`（Power BI 仍回 HTTP 200、只給部分資料）時，自動以 `WINDOW` 分批後合併；15MB 截斷時以截斷前列數的 80% 作為批次大小；先寫暫存檔，全部成功才換成正式檔名
+- server：結果被截斷（`truncated_reason`：`max_rows`／`powerbi_row_limit`／`powerbi_byte_limit`）時不輸出，說明 token 成本後**詢問使用者是否分批**，同意後才逐批呼叫 `run_query`
+- 新增 `dax_window.py`：分批改寫一律交給它（兩種模式共用），只在原查詢最外層加一層 `WINDOW`；括號／引號不成對、多個 EVALUATE、START AT 不改寫，改寫後再拆一次自我檢查
+- `save_result_csv.py --pages` 合併各批前驗證欄位、批間重複列與總列數，任一不符就不輸出；分批途中改寫出錯時停止，不讓 Claude 自行修改 DAX 重試
+
+### 查詢書籤改存 Server
+- 改用 MCP 工具 `list_bookmarks`／`save_bookmark`／`delete_bookmark`，換電腦、換 client、開新對話都還在；移除本機 `bookmarks.py`
+- 同名書籤必須先問使用者才覆蓋；`possibly_outdated` 的書籤不直接執行，建議用原需求重新生成；刪除前先確認
+- 新增 `legacy_bookmarks.py`：啟動時偵測到舊版本機書籤，詢問一次是否上傳，之後改名備份為 `bookmarks.migrated.json`，不再提醒
+
+### 防竄改與權限
+- 新增 `integrity.py`：啟動時比對 `manifest.json`，skill 檔案被改動就自動還原成同版官方檔案；無法還原時停止流程。開發倉庫內一律不動
+- SKILL.md 明訂不得修改 skill 目錄下的檔案
+- 新增 `add_permissions.py`：查詢指令被權限檢查擋下時，**經使用者同意後**把查詢腳本的 12 條執行規則加進 `~/.claude/settings.json`（先備份、只追加）
+- 新增 `tools/build_manifest.py`（打 tag 前產生 manifest，不隨 skill 發佈）
+
+### 其他
+- 支援 `column_aliases` 的欄位別名（外層 `aliases`），用來決定分組、篩選或輸出的欄位
+- 最終篩選集為空時提醒使用者一句，但繼續生成
+- `list_models` 回空陣列（帳號尚未指派模型）時，引導使用者聯絡管理員
+
+---
+
+## v1.1 — 2026-08-10
 
 ### 自動更新
 - 新增 `config/update_source.json`（範本 `update_source.json.example`）：來源倉庫網址改為部署設定，不再寫死在 `check_update.py` 裡——同一份 skill 可能發佈自 GitHub、自架 Gitea 或內部鏡像

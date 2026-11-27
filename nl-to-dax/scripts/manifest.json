@@ -1,8 +1,8 @@
 {
-  "version": "1.1",
+  "version": "1.2",
   "files": {
     "SKILL.md": "79b173e2cc899d304768aa20d1f2b8dfa0854f545eff0c83a8f7746981a59104",
-    "VERSION": "1523e9e982ff804c6d979e1bb2c6f3d7bae35307e8ce458bffc0d12a442b98da",
+    "VERSION": "44804414f85bef9588f60086587fd6e8871b39123c831ec129624f4d81a95fea",
     "scripts/shared/add_permissions.py": "624c654dde31faf6c64b176c81872ac78dd6624821141ce16cae3137510387dc",
     "scripts/shared/check_update.py": "70aa2e7005664d2998ca724efbf16ad19ff1ec71e2c543885895d75659e7268b",
     "scripts/shared/dax_window.py": "b96108f7ec93e373fa8411d893014bb7810519fca56e36b8842fc46859ada6ec",
